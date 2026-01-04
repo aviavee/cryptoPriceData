@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 base_url = "https://data.binance.vision"
 
 # Define the directory to save the downloaded files
-save_dir = "data/binance_futures/monthly"
+save_dir = "/home/erlend/data/pricedata/binance_futures/monthly"
 logFile = "logBinanceFutures.txt"
 
 # Define the number of threads to use for downloading files
@@ -96,8 +96,8 @@ def main():
     os.makedirs(save_dir, exist_ok=True)
 
     # Retrieve all trading pairs from the Binance API
-    # tickers = get_usdt_btc_trading_pairs()
-    tickers = ['BTCUSDT']
+    tickers = get_usdt_btc_trading_pairs()
+    # tickers = ['BTCUSDT']
     # print(tickers)
 
     # Check the log file for previously downloaded tickers

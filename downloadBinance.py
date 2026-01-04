@@ -35,7 +35,7 @@ from concurrent.futures import ThreadPoolExecutor
 base_url = "https://data.binance.vision"
 
 # Define the directory to save the downloaded files
-save_dir = "data/binance/monthly"
+save_dir = "/home/erlend/data/pricedata/binance/monthly"
 
 # Define the number of threads to use for downloading files
 num_threads = 15
@@ -75,6 +75,21 @@ def download_file(url, save_path):
 
 # Define the function to download all available candlestick data for a given ticker and timeframe
 def download_candlestick_data(ticker, timeframe):
+    """
+    Downloads candlestick data for a given ticker and timeframe from Binance.
+    This function creates a subfolder inside the save directory for the specified ticker and timeframe,
+    and downloads the candlestick data for each month starting from the current month and going backwards
+    until no more data is found.
+    Args:
+        ticker (str): The ticker symbol for the cryptocurrency (e.g., 'BTCUSDT').
+        timeframe (str): The timeframe for the candlestick data (e.g., '1d', '1h').
+    Raises:
+        requests.exceptions.HTTPError: If there is an HTTP error during the download process.
+    Notes:
+        - The function assumes that the base URL and save directory are defined globally.
+        - The function skips downloading if the file already exists and is not empty.
+        - The function stops downloading when a 404 HTTP error is encountered, indicating no more data is available.
+    """
     # Set the parameters for the candlestick data URL
     biz = "spot"
     interval = timeframe

@@ -27,7 +27,7 @@ def get_usdt_btc_trading_pairs():
     return pairs
 
 base_url = "https://download.gatedata.org"
-save_dir = "data/gateio"
+save_dir = "/home/erlend/data/pricedata/gateio"
 baseAssets = ['BTC', 'ETH' ,'USDT']
 num_threads = 64
 biz = "spot"
