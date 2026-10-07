@@ -1,9 +1,10 @@
+import argparse
 import os
 import requests
 import signal
-from datetime import date, timedelta
-from dateutil.relativedelta import relativedelta
 from concurrent.futures import ThreadPoolExecutor
+
+from binanceArchive import list_symbols, list_zip_files
 
 # Set the base URL for the Binance data download
 base_url = "https://data.binance.vision"
@@ -21,19 +22,48 @@ max_errors = 2
 timeframes = ["1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d", '3d']
 
 # Download active trading pairs from Binance
-def get_usdt_btc_trading_pairs():
+def get_usdt_btc_trading_pairs(quotes=("USDC",)):
     # Set up the API endpoint for USD-Margined (UM) Futures
     endpoint = "https://fapi.binance.com/fapi/v1/exchangeInfo"
 
     # Make the API request
     response = requests.get(endpoint)
 
-    # Parse the response JSON and extract only USDT pairs for UM futures
-    pairs = [pair['symbol'] for pair in response.json()["symbols"] 
-             if pair["quoteAsset"] == "USDT" and pair["contractType"] == "PERPETUAL"]
+    # Parse the response JSON and extract only actively trading perpetual pairs for the given quote assets
+    pairs = [pair['symbol'] for pair in response.json()["symbols"]
+             if pair["quoteAsset"] in quotes and pair["contractType"] == "PERPETUAL"
+             and pair["status"] == "TRADING"]
 
     # Return the list of trading pairs
     return pairs
+
+
+# Non-ticker dataset subfolders that live directly under save_dir alongside ticker directories
+dataset_subfolders = ["premiumIndexKlines", "fundingRate"]
+
+
+# Find delisted perpetuals: symbols present in the Binance data archive that are no longer trading.
+# Their data is kept (and downloaded) so backtests are not survivorship-biased.
+# Dated delivery contracts (e.g. BTCUSDT_240628) contain "_" and are skipped.
+def get_delisted_tickers(active_tickers, quotes=("USDC",)):
+    archived = list_symbols("futures/um/monthly/klines")
+    return sorted(s for s in archived if s.endswith(tuple(quotes)) and "_" not in s and s not in set(active_tickers))
+
+
+# Download every .zip under an archive prefix that is not already in ticker_dir
+def download_missing(archive_prefix, ticker_dir):
+    os.makedirs(ticker_dir, exist_ok=True)
+    for key in list_zip_files(archive_prefix):
+        save_path = os.path.join(ticker_dir, os.path.basename(key))
+        if os.path.exists(save_path) and os.path.getsize(save_path) > 0:
+            continue
+        url = f"{base_url}/{key}"
+        try:
+            download_file(url, save_path)
+            print(f"Downloaded {url} to {save_path}")
+        except requests.exceptions.HTTPError as e:
+            if e.response.status_code != 404:
+                raise
 
 # Define the function to download a file from the Binance data download URL
 def download_file(url, save_path):
@@ -43,68 +73,80 @@ def download_file(url, save_path):
         for chunk in response.iter_content(chunk_size=8192):
             f.write(chunk)
 
-# Define the function to download all available candlestick data for a given ticker and timeframe
-def download_candlestick_data(ticker, timeframe):
-    # Set the parameters for the candlestick data URL
-    biz = "futures/um"
-    interval = timeframe
-    # print(interval)
-    today = date.today() - relativedelta(months=+1)
-    year_month = today.strftime("%Y-%m")
-    # print(year_month)
-    # quit()
+# Define the function to download all available candlestick-style (klines/premiumIndexKlines) data for a given ticker, dataset and timeframe
+def download_klines_style_data(ticker, timeframe, dataset="klines"):
+    # Keep "klines" at its original save_dir/ticker/timeframe location for backwards compatibility;
+    # other datasets get their own save_dir/{dataset}/ticker/timeframe tree.
+    if dataset == "klines":
+        ticker_dir = os.path.join(save_dir, ticker, timeframe)
+    else:
+        ticker_dir = os.path.join(save_dir, dataset, ticker, timeframe)
+    download_missing(f"data/futures/um/monthly/{dataset}/{ticker}/{timeframe}/", ticker_dir)
 
-    # Create a subfolder inside the save directory for the current ticker and timeframe
-    ticker_dir = os.path.join(save_dir, ticker, timeframe)
-    os.makedirs(ticker_dir, exist_ok=True)
+# Define the function to download all available funding rate data for a given ticker (no timeframe/interval)
+def download_funding_rate_data(ticker):
+    dataset = "fundingRate"
+    download_missing(f"data/futures/um/monthly/{dataset}/{ticker}/", os.path.join(save_dir, dataset, ticker))
 
-    # Download candlestick data for each day in the current month
-    while True:
-        year_month = today.strftime("%Y-%m")
-        # url = f"{base_url}/data/{biz}/daily/klines/{ticker}/{interval}/{ticker}-{interval}-{year_month}-{today.day:02d}.zip"
-        url = f"{base_url}/data/{biz}/monthly/klines/{ticker}/{interval}/{ticker}-{interval}-{year_month}.zip"
-        # print(url)
-        # save_path = os.path.join(ticker_dir, f"{ticker}-{interval}-{year_month}-{today.day:02d}.zip")
-        save_path = os.path.join(ticker_dir, f"{ticker}-{interval}-{year_month}.zip")
+# The set of independently-trackable datasets a ticker can be downloaded for
+datasets = ["klines", "premiumIndexKlines", "fundingRate"]
 
-        if os.path.exists(save_path) and os.path.getsize(save_path) == 0:
-            os.remove(save_path)
-        elif os.path.exists(save_path):
-            today = today - relativedelta(months=+1)
-            continue
-        
-        try:
-            download_file(url, save_path)
-            print(f"Downloaded {url} to {save_path}")
-        except requests.exceptions.HTTPError as e:
-            if e.response.status_code == 404:
-                print(f"{url} not found. Skipping...")
-                break
-        # Move to the previous day
-        today = today - relativedelta(months=+1)
-
-# Define the function to download all available candlestick data for a given ticker
-def download_candlestick_data_all_timeframes(ticker):
-    # Download candlestick data for each timeframe using multithreading
-    with ThreadPoolExecutor(max_workers=num_threads) as executor:
-        executor.map(lambda tf: download_candlestick_data(ticker, tf), timeframes)
+# Download a single dataset for a ticker (all timeframes, if the dataset has any)
+def download_dataset(ticker, dataset):
+    if dataset == "fundingRate":
+        download_funding_rate_data(ticker)
+    else:
+        with ThreadPoolExecutor(max_workers=num_threads) as executor:
+            executor.map(lambda tf: download_klines_style_data(ticker, tf, dataset), timeframes)
 
 # Define the main function to download all available candle
 
 def main():
+    parser = argparse.ArgumentParser(description="Download Binance USDT-M futures data (including delisted symbols)")
+    parser.add_argument("--quotes", nargs="+", default=["USDC"], metavar="QUOTE",
+                        help="Quote assets to download, e.g. USDT USDC (default: USDC)")
+    parser.add_argument("--timeframes", nargs="+", default=None, choices=timeframes, metavar="TF",
+                        help=f"Timeframes to download, e.g. 1d (default: all of {' '.join(timeframes)})")
+    parser.add_argument("--datasets", nargs="+", default=None, choices=datasets, metavar="DATASET",
+                        help=f"Datasets to download (default: all of {' '.join(datasets)})")
+    parser.add_argument("--no-delisted", action="store_true",
+                        help="Only download currently trading symbols")
+    args = parser.parse_args()
+    quotes = [q.upper() for q in args.quotes]
+    # The log marks a (ticker, dataset) as fully downloaded, which is not true for a partial
+    # timeframe selection, so it is neither read nor written when --timeframes is given
+    use_log = args.timeframes is None
+    if args.timeframes:
+        timeframes[:] = args.timeframes
+    selected_datasets = args.datasets or datasets
+
     # Create the directory to save the downloaded files
     os.makedirs(save_dir, exist_ok=True)
 
     # Retrieve all trading pairs from the Binance API
-    tickers = get_usdt_btc_trading_pairs()
+    tickers = get_usdt_btc_trading_pairs(quotes)
     # tickers = ['BTCUSDT']
     # print(tickers)
 
-    # Check the log file for previously downloaded tickers
-    downloaded_tickers = []
-    if os.path.exists(os.path.join(save_dir, logFile)):
+    # Also download delisted tickers (kept on disk for backtesting)
+    if not args.no_delisted:
+        tickers += get_delisted_tickers(tickers, quotes)
+
+    # Check the log file for previously completed (ticker, dataset) pairs.
+    # Entries are stored as "TICKER:dataset". Older log entries with no ":dataset"
+    # suffix predate the premiumIndexKlines/fundingRate additions and mean only
+    # "klines" was completed for that ticker.
+    completed = set()
+    if use_log and os.path.exists(os.path.join(save_dir, logFile)):
         with open(os.path.join(save_dir, logFile), "r") as f:
-            downloaded_tickers = f.read().splitlines()
+            for line in f.read().splitlines():
+                if not line:
+                    continue
+                if ":" in line:
+                    ticker, dataset = line.split(":", 1)
+                else:
+                    ticker, dataset = line, "klines"
+                completed.add((ticker, dataset))
 
     # Function to handle graceful shutdown on KeyboardInterrupt
     def handle_keyboard_interrupt(executor):
@@ -121,12 +163,14 @@ def main():
         with ThreadPoolExecutor(max_workers=num_threads) as executor:
             futures = []
             for ticker in tickers:
-                if ticker not in downloaded_tickers:
-                    future = executor.submit(download_candlestick_data_all_timeframes, ticker)
-                    futures.append(future)
-                    # Log the downloaded ticker
-                    with open(os.path.join(save_dir, logFile), "a") as f:
-                        f.write(f"{ticker}\n")
+                for dataset in selected_datasets:
+                    if (ticker, dataset) not in completed:
+                        future = executor.submit(download_dataset, ticker, dataset)
+                        futures.append(future)
+                        # Log the completed (ticker, dataset) pair
+                        if use_log:
+                            with open(os.path.join(save_dir, logFile), "a") as f:
+                                f.write(f"{ticker}:{dataset}\n")
     except KeyboardInterrupt:
         print("\nKeyboardInterrupt caught in main program. Cancelling tasks...")
         # Shutting down the executor immediately

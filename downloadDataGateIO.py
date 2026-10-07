@@ -15,6 +15,7 @@ Input Variables:
 - start_date_str: The start date for data download in 'YYYYMMDD' format (e.g., '20180101').
 - end_date_str: The end date for data download in 'YYYYMMDD' format (e.g., '20240117'). Ensure this date is not beyond the current date.
 - config_file: Path to the freqtrade configuration file (e.g., 'user_data/GateIO.json').
+- data_dir: Folder freqtrade saves the data to (overrides the datadir in the config).
 - timeframe_str: Desired timeframe for the data in specific formats (e.g., '1m', '4h', '1d', '1w', '1M').
 
 Output:
@@ -66,9 +67,9 @@ def calculate_segments(start_date_str, end_date_str, timeframe_minutes):
     
     return segments
 
-def download_data(segment, config_file, timeframe_str):
+def download_data(segment, config_file, timeframe_str, data_dir):
     """Download data for a given segment."""
-    command = f"freqtrade download-data --trading-mode spot -c {config_file} -t {timeframe_str} --timerange {segment[0]}-{segment[1]}"
+    command = f"freqtrade download-data --trading-mode spot -c {config_file} --datadir {data_dir} -t {timeframe_str} --timerange {segment[0]}-{segment[1]}"
     print(f"Executing: {command}")
     subprocess.run(command, shell=True)
 
@@ -76,7 +77,8 @@ def main():
     start_date_str = "20180101"
     end_date_str = "20240117"
     config_file = "user_data/GateIO.json"
-    timeframe_str = "15m"  # Example format: 1m, 4h, 1d, 1w, 1M
+    data_dir = "/home/erlend/data/pricedata/gateio/freqtrade"
+    timeframe_str = "1w"  # Example format: 1m, 4h, 1d, 1w, 1M
     
     # Convert timeframe to minutes for segment calculation
     try:
@@ -87,7 +89,7 @@ def main():
 
     segments = calculate_segments(start_date_str, end_date_str, timeframe_minutes)
     for segment in segments:
-        download_data(segment, config_file, timeframe_str)
+        download_data(segment, config_file, timeframe_str, data_dir)
 
 if __name__ == "__main__":
     main()

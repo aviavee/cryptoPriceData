@@ -1,9 +1,9 @@
 import os
 import requests
 import signal
-from datetime import date
-from dateutil.relativedelta import relativedelta
 from concurrent.futures import ThreadPoolExecutor
+
+from binanceArchive import list_symbols, list_zip_files
 import time
 
 # Set the base URL for the Binance data download
@@ -12,7 +12,7 @@ base_url = "https://data.binance.vision"
 # Define the directory to save the downloaded files
 save_dir = "/home/erlend/data/pricedata/binance/trades/monthly"  # Modified save directory for spot
 logFile = "logBinanceSpotTrades.txt"  # Modified log file name for spot
-max_tickers = 50   # Maximum number of tickers to download
+max_tickers = 500   # Maximum number of tickers to download
 # Define the number of threads to use for downloading files
 num_threads = 15
 num_errors = []
@@ -43,7 +43,7 @@ def get_usdt_btc_trading_pairs():
         volume_response.raise_for_status()
         volume_data = volume_response.json()
         for item in volume_data:
-            if item["symbol"].endswith("USDT"):  # Filter for USDT pairs
+            if item["symbol"].endswith("USDT"):  # Filter for USDC pairs
                  volume_dict[item["symbol"]] = float(item["volume"])
     except requests.exceptions.RequestException as e:
         print(f"Error fetching volume data from Binance: {e}")
@@ -66,6 +66,13 @@ def get_usdt_btc_trading_pairs():
     return sorted_tickers, volume_dict
 
 
+# Find delisted tickers: symbols present in the Binance data archive that are no longer trading.
+# Their data is kept (and downloaded) so backtests are not survivorship-biased.
+def get_delisted_tickers(active_tickers):
+    archived = list_symbols("spot/monthly/trades")
+    return sorted(s for s in archived if s.endswith("USDT") and s not in set(active_tickers))
+
+
 # Define the function to download a file from the Binance data download URL
 def download_file(url, save_path):
     response = requests.get(url, stream=True)
@@ -76,31 +83,22 @@ def download_file(url, save_path):
 
 # Define the function to download all available trade data for a given ticker
 def download_trade_data(ticker):
-    biz = "data/spot"  # Changed to spot
-    today = date.today() - relativedelta(months=+1) #Starts with the previous month.
-
-    ticker_dir = os.path.join(save_dir, ticker) #Modified save directory to include trades and ticker name
+    ticker_dir = os.path.join(save_dir, ticker)
     os.makedirs(ticker_dir, exist_ok=True)
 
-    while True:
-      year_month = today.strftime("%Y-%m")
-      url = f"{base_url}/{biz}/monthly/trades/{ticker}/{ticker}-trades-{year_month}.zip"
-      save_path = os.path.join(ticker_dir, f"{ticker}-trades-{year_month}.zip")
-
-      if os.path.exists(save_path) and os.path.getsize(save_path) == 0:
-            os.remove(save_path)
-      elif os.path.exists(save_path):
-          today = today - relativedelta(months=+1)
-          continue
-      try:
+    # List what the archive holds (works for delisted tickers whose data ended long ago)
+    # and download every month we don't already have
+    for key in list_zip_files(f"data/spot/monthly/trades/{ticker}/"):
+        save_path = os.path.join(ticker_dir, os.path.basename(key))
+        if os.path.exists(save_path) and os.path.getsize(save_path) > 0:
+            continue
+        url = f"{base_url}/{key}"
+        try:
             download_file(url, save_path)
             print(f"Downloaded {url} to {save_path}")
-      except requests.exceptions.HTTPError as e:
-            if e.response.status_code == 404:
-                print(f"{url} not found. Skipping...")
-                break
-      # Move to the previous month
-      today = today - relativedelta(months=+1)
+        except requests.exceptions.HTTPError as e:
+            if e.response.status_code != 404:
+                raise
 
 
 # Define the main function to download all available trade
@@ -111,6 +109,8 @@ def main():
     # Retrieve all trading pairs from the Binance API
     tickers, volume_dict = get_usdt_btc_trading_pairs()
     # tickers = ['BTCUSDT'] # Example for testing
+
+    delisted_tickers = get_delisted_tickers(tickers)
 
     # Check the log file for previously downloaded tickers
     downloaded_tickers = []
@@ -147,6 +147,13 @@ def main():
                 if tickers_downloaded_count >= max_tickers:
                    print(f"Downloaded {tickers_downloaded_count} tickers. Stopping download.")
                    break #Stop downloading after reaching max_tickers
+
+            # Delisted tickers are always downloaded (kept for backtesting), outside the max_tickers limit
+            for ticker in delisted_tickers:
+                if ticker not in downloaded_tickers:
+                    futures.append(executor.submit(download_trade_data, ticker))
+                    with open(os.path.join(save_dir, logFile), "a") as f:
+                        f.write(f"{ticker}\n")
 
     except KeyboardInterrupt:
         print("\nKeyboardInterrupt caught in main program. Cancelling tasks...")

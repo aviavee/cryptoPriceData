@@ -16,36 +16,38 @@ def parse_date_from_filename(filename):
     except ValueError:
         return None
 
-def construct_download_url(base_url, ticker, timeframe, year_month):
+def construct_download_url(base_url, biz, data_type, ticker, year_month):
     """Constructs a direct download URL for the missing file."""
-    return f"{base_url}/spot/candlesticks_{timeframe}/{year_month}/{ticker}-{year_month}.csv.gz"
+    return f"{base_url}/{biz}/{data_type}/{year_month}/{ticker}-{year_month}.csv.gz"
 
 def find_missing_files(base_directory, base_url):
-    """Finds missing files based on year and month continuity within each ticker/timeframe, between the min and max dates, and prints download URLs."""
-    for ticker in os.listdir(base_directory):
-        ticker_path = os.path.join(base_directory, ticker)
-        if os.path.isdir(ticker_path):
-            for timeframe in os.listdir(ticker_path):
-                timeframe_path = os.path.join(ticker_path, timeframe)
-                if os.path.isdir(timeframe_path):
-                    files = list(find_files_in_timeframe(timeframe_path))
-                    dates = [parse_date_from_filename(file) for file in files]
-                    dates = [date for date in dates if date is not None]
-                    if dates:
-                        dates.sort()
-                        start_date = dates[0]
-                        end_date = dates[-1]
-                        current_date = start_date
-                        while current_date <= end_date:
-                            year_month = current_date.strftime('%Y%m')
-                            expected_filename = f"{ticker}-{year_month}.csv.gz"
-                            if not any(file.startswith(expected_filename.split('-')[0]) for file in files if parse_date_from_filename(file) == current_date):
-                                print(f"Missing file in {ticker}/{timeframe}: {expected_filename}")
-                                download_url = construct_download_url(base_url, ticker, timeframe, year_month)
-                                print(f"Download URL: {download_url}")
-                            current_date += timedelta(days=31)
-                            current_date = datetime(current_date.year, current_date.month, 1)  # Normalize to first of month
+    """Finds missing monthly files for each biz/data_type/ticker folder (layout used by downloadGateIOAll.py), between the min and max dates, and prints download URLs."""
+    for biz in sorted(os.listdir(base_directory)):
+        biz_path = os.path.join(base_directory, biz)
+        if not os.path.isdir(biz_path):
+            continue
+        for data_type in sorted(os.listdir(biz_path)):
+            data_type_path = os.path.join(biz_path, data_type)
+            if not os.path.isdir(data_type_path):
+                continue
+            for ticker in sorted(os.listdir(data_type_path)):
+                ticker_path = os.path.join(data_type_path, ticker)
+                if not os.path.isdir(ticker_path):
+                    continue
+                files = list(find_files_in_timeframe(ticker_path))
+                dates = sorted(d for d in (parse_date_from_filename(f) for f in files) if d is not None)
+                if not dates:
+                    continue
+                present = set(dates)
+                current_date = dates[0]
+                while current_date <= dates[-1]:
+                    if current_date not in present:
+                        year_month = current_date.strftime('%Y%m')
+                        print(f"Missing file in {biz}/{data_type}/{ticker}: {ticker}-{year_month}.csv.gz")
+                        print(f"Download URL: {construct_download_url(base_url, biz, data_type, ticker, year_month)}")
+                    current_date += timedelta(days=31)
+                    current_date = datetime(current_date.year, current_date.month, 1)  # Normalize to first of month
 
-# Use the specified working folder 'data/gateio'.
+# Same folder downloadGateIOAll.py saves to.
 base_url = "https://download.gatedata.org"
-find_missing_files('data/gateio', base_url)
+find_missing_files('/home/erlend/data/pricedata/gateio', base_url)

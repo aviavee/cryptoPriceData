@@ -8,3 +8,5 @@ lib64
 downloadBinanceV2.py
 importBinance.py
 *.log
+__pycache__
+.env

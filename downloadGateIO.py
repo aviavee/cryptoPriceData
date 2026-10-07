@@ -1,66 +1,82 @@
 """
-This Python script automates the process of downloading candlestick data for active trading pairs from the Gate.IO cryptocurrency exchange. It utilizes the Gate.IO API to fetch trading pairs settled in USDT and BTC and then downloads the historical candlestick data for various timeframes. The script supports multithreading to enhance the efficiency of downloads and handles data integrity checks for the downloaded gzip files.
+This Python script is designed to download spot and futures data for various trading pairs from the
+Gate.io cryptocurrency exchange. It lists the public Gate.io data archive (download.gatedata.org)
+month by month and downloads the monthly files in a compressed format for each trading pair or
+contract. The script supports multiple timeframes and employs multithreading to enhance the
+efficiency of data downloads.
 
-Features:
-- Fetches active USDT and BTC trading pairs using the Gate.IO API.
-- Downloads candlestick data for specified timeframes (1m, 5m, 1h, 4h, 1d) over a period starting from 50 days ago.
-- Supports multithreading for faster downloads of candlestick data across different timeframes and trading pairs.
-- Performs data integrity checks on the downloaded gzip files, ensuring that corrupt files are identified and re-downloaded if necessary.
-- Organizes downloaded data into a structured directory format based on ticker symbols and timeframes.
+Key features include:
+- Downloading from the spot, futures_usdt (USDT-margined perpetuals) and futures_btc
+  (BTC-margined perpetuals) markets, chosen with --markets.
+- Fetching active trading pairs / contracts from the Gate.io API for the chosen quote assets
+  (default USDT, USDC, or --quotes ALL for every pair). The quote filter only applies to spot,
+  since each futures market has a single settle currency.
+- Downloading candlestick data for the timeframes available in the archive (spot: 30s, 1m, 5m, 1h,
+  4h, 1d, 7d; futures: 10s, 1m, 5m, 1h, 4h, 1d, 7d), plus optional extra data types with --extra
+  (spot: deals; futures: trades, mark_prices, funding_updates, funding_applies).
+- Utilizing a ThreadPoolExecutor to download files concurrently, significantly improving the
+  speed of data acquisition.
+- Handling HTTP errors gracefully and skipping downloads for unavailable data.
+- Organizing downloaded files as <market>/<data_type>/<ticker>/ (the layout checkGateIOFiles.py
+  and downloadGateIOAll.py use).
+- Also downloading delisted trading pairs and contracts (found by listing the data archive) and
+  never deleting their data, so backtests are free of survivorship bias.
+- Skipping files that are already on disk, so the script can be rerun to pick up new months.
 
-Usage:
-- The script is designed to be executed directly, with no additional arguments required.
-- Users can customize the list of base assets, timeframes, and the number of threads for downloading data.
+The script requires external libraries including requests for HTTP requests, os for filesystem
+operations, and concurrent.futures for multithreading.
 
-Dependencies:
-- `os` for directory operations.
-- `requests` for making HTTP requests to the Gate.IO API and downloading files.
-- `gzip` for handling gzip file operations.
-- `datetime` for date manipulations to determine the time range for data downloads.
-- `concurrent.futures` for implementing multithreading.
-
-Note: Before running the script, ensure that the necessary Python packages are installed and that you have sufficient disk space for the downloaded data.
+Note: This script is intended for educational and research purposes, and its use should comply with
+Gate.io's API terms of service.
 """
 
+import argparse
 import os
 import requests
-import gzip
-from datetime import date, timedelta
-from dateutil.relativedelta import relativedelta
 from concurrent.futures import ThreadPoolExecutor
-from tqdm import tqdm
 
-#Download active trading pairs from Gate.IO
-def get_usdt_btc_trading_pairs():
-    # Set up the API endpoint and parameters
-    endpoint = "https://api.gateio.ws/api/v4/spot/currency_pairs"
-    params = {"settle": "usdt,btc,eth"}
-
-    # Make the API request
-    response = requests.get(endpoint, params=params)
-    
-    # Parse the response JSON and extract the trading pairs
-    pairs = [pair["id"] for pair in response.json()]
-
-    # Return the list of trading pairs
-    return pairs
+from gateioArchive import list_months, list_files, ticker_from_key
 
 # Set the base URL for the Gate.io data download
 base_url = "https://download.gatedata.org"
 
 # Define the directory to save the downloaded files
-# save_dir = "user_data/priceData/data/gateio"
-save_dir = "data/gateio"
-
-baseAssets = ['BTC', 'ETH' ,'USDT']
-# baseAssets = ['USDT']
+save_dir = "/home/erlend/data/pricedata/gateio"
 
 # Define the number of threads to use for downloading files
-num_threads = 10
+num_threads = 15
 
-# Define the available timeframes
-timeframes = ["1m", "5m", "1h", "4h", "1d"]
-# timeframes = ["1m"]
+# Define the available markets
+markets = ["spot", "futures_usdt", "futures_btc"]
+
+# Define the available timeframes (30s only exists for spot, 10s only for futures)
+# timeframes = ["10s", "30s", "1m", "5m", "1h", "4h", "1d", "7d"]
+timeframes = ["1d"]
+
+# Define the extra (non-candlestick) data types per market
+extra_types = {
+    "spot": ["deals"],
+    "futures_usdt": ["trades", "mark_prices", "funding_updates", "funding_applies"],
+    "futures_btc": ["trades", "mark_prices", "funding_updates", "funding_applies"],
+}
+
+# Default quote assets to download spot data for
+default_quotes = ["USDT", "USDC"]
+
+
+# Download active trading pairs / contracts from Gate.io for a market
+def get_trading_pairs(market, quotes=default_quotes):
+    if market == "spot":
+        response = requests.get("https://api.gateio.ws/api/v4/spot/currency_pairs")
+        response.raise_for_status()
+        return [pair["id"] for pair in response.json()
+                if (quotes is None or pair["quote"] in quotes) and pair["trade_status"] == "tradable"]
+
+    settle = market.split("_")[1]
+    response = requests.get(f"https://api.gateio.ws/api/v4/futures/{settle}/contracts")
+    response.raise_for_status()
+    return [c["name"] for c in response.json() if c["status"] == "trading" and not c["in_delisting"]]
+
 
 # Define the function to download a file from the Gate.io data download URL
 def download_file(url, save_path):
@@ -70,95 +86,95 @@ def download_file(url, save_path):
         for chunk in response.iter_content(chunk_size=8192):
             f.write(chunk)
 
-# Define the function to download all available candlestick data for a given ticker and timeframe
-def download_candlestick_data(ticker, timeframe):
-    # Set the parameters for the candlestick data URL
-    biz = "spot"
-    today = date.today() - timedelta(days=50)
-    # last_month = date.today() - timedelta(days=50)
-    year_month = today.strftime("%Y%m")
 
-    # Create a subfolder inside the save directory for the current ticker and timeframe
-    ticker_dir = os.path.join(save_dir, ticker, timeframe)
+# Define the function to download one archive file unless it is already on disk
+def download_key(key):
+    """
+    Downloads one monthly file from the Gate.io archive.
+    Args:
+        key (str): The archive key, e.g. 'spot/candlesticks_1d/202401/BTC_USDT-202401.csv.gz'.
+    Notes:
+        - The file is saved to <save_dir>/<market>/<data_type>/<ticker>/.
+        - The function skips downloading if the file already exists and is not empty.
+    """
+    market, data_type = key.split("/")[:2]
+    ticker_dir = os.path.join(save_dir, market, data_type, ticker_from_key(key))
     os.makedirs(ticker_dir, exist_ok=True)
+    save_path = os.path.join(ticker_dir, os.path.basename(key))
+    if os.path.exists(save_path) and os.path.getsize(save_path) > 0:
+        return
+    url = f"{base_url}/{key}"
+    try:
+        download_file(url, save_path)
+        print(f"Downloaded {url} to {save_path}")
+    except requests.exceptions.HTTPError as e:
+        if os.path.exists(save_path):
+            os.remove(save_path)  # Clean up partially downloaded file
+        if e.response.status_code != 404:
+            print(f"Failed to download {url}: {e}")
 
-    # Download candlestick data for each month, starting from last month
-    while True:
-        # Check if ticker ends with any value in baseAssets
-        if any(ticker.endswith(asset) for asset in baseAssets):
-            url = f"{base_url}/{biz}/candlesticks_{timeframe}/{year_month}/{ticker}-{year_month}.csv.gz"
-            save_path = os.path.join(ticker_dir, f"{ticker}-{year_month}.csv.gz")
-            if os.path.exists(save_path):
-                # Check if the existing file is a valid gzip file
-                try:
-                    with gzip.open(save_path, 'rb') as f:
-                        # Try reading some data to ensure it's a valid gzip file
-                        f.read(1)
-                    # print(f"File {save_path} is a valid gzip file, skipping download")
-                    # File is valid, skip download
-                    pass
-                except (OSError, EOFError) as e:
-                    # If an error occurs, the file is not a valid gzip file
-                    print(f"File {save_path} is not a valid gzip file. Deleting file...")
-                    os.remove(save_path)
-                    # After deleting, you might want to download the file again
-                    try:
-                        download_file(url, save_path)
-                        print(f"Redownloaded {url} to {save_path}")
-                    except requests.exceptions.HTTPError as e:
-                        if e.response.status_code == 404:
-                            # print(f"{url} not found. Skipping...")
-                            break
-            else:
-                # File does not exist, proceed with download
-                try:
-                    download_file(url, save_path)
-                    print(f"Downloaded {url} to {save_path}")
-                except requests.exceptions.HTTPError as e:
-                    if e.response.status_code == 404:
-                        # print(f"{url} not found. Skipping...")
-                        break
-        else:
-            # print(f"Ticker {ticker} does not end with a value contained in baseAssets, skipping...")
-            # Optionally, you can decide to break or continue based on your loop's logic
-            pass
-            # break
 
-        # Move to the previous month
-        today = today - relativedelta(months=1)
-        year_month = today.strftime("%Y%m")
+# Define the function to download all data of one data type in a market
+def download_data_type(market, data_type, quotes, active_tickers, executor):
+    """
+    Lists every month in the archive for the data type and downloads the files of the wanted tickers.
+    Args:
+        market (str): 'spot', 'futures_usdt' or 'futures_btc'.
+        data_type (str): The archive folder, e.g. 'candlesticks_1h' or 'funding_applies'.
+        quotes (list | None): Spot quote assets to keep, e.g. ['USDT', 'USDC'], or None for all pairs.
+        active_tickers (set | None): Only download these tickers, or None to include delisted ones.
+        executor (ThreadPoolExecutor): Executor the downloads are submitted to.
+    """
+    data_path = f"{market}/{data_type}"
+    suffixes = tuple(f"_{q}" for q in quotes) if quotes and market == "spot" else ("",)
+    months = list_months(data_path)
+    if not months:
+        print(f"{data_path}: not in the archive, skipping")
+        return
+    for month in months:
+        keys = [k for k in list_files(data_path, month) if ticker_from_key(k).endswith(suffixes)]
+        if active_tickers is not None:
+            keys = [k for k in keys if ticker_from_key(k) in active_tickers]
+        print(f"{data_path}/{month}: {len(keys)} files")
+        # Wait for the month to finish before listing the next one
+        list(executor.map(download_key, keys))
 
-# Define the function to download all available candlestick data for a given ticker
-def download_candlestick_data_all_timeframes(ticker):
-    # Download candlestick data for each timeframe using multithreading
-    with ThreadPoolExecutor(max_workers=num_threads) as executor:
-        executor.map(lambda tf: download_candlestick_data(ticker, tf), timeframes)
 
-# Define the main function to download all available candlestick data for all tickers and timeframes
 def main():
+    all_extra = sorted({t for types in extra_types.values() for t in types})
+    parser = argparse.ArgumentParser(description="Download Gate.io spot and futures data (including delisted symbols)")
+    parser.add_argument("--markets", nargs="+", default=["spot"], choices=markets, metavar="MARKET",
+                        help=f"Markets to download, any of {' '.join(markets)} (default: spot)")
+    parser.add_argument("--quotes", nargs="+", default=default_quotes, metavar="QUOTE",
+                        help=f"Spot quote assets to download, e.g. USDT BTC, or ALL for every pair (default: {' '.join(default_quotes)})")
+    parser.add_argument("--timeframes", nargs="+", default=timeframes, choices=timeframes, metavar="TF",
+                        help=f"Candlestick timeframes to download, e.g. 1d (default: all of {' '.join(timeframes)})")
+    parser.add_argument("--extra", nargs="*", default=[], choices=all_extra, metavar="TYPE",
+                        help=f"Extra data types to download, any of {' '.join(all_extra)} (default: none)")
+    parser.add_argument("--no-delisted", action="store_true",
+                        help="Only download currently trading symbols")
+    args = parser.parse_args()
+    quotes = [q.upper() for q in args.quotes]
+    if "ALL" in quotes:
+        quotes = None
+
     # Create the directory to save the downloaded files
     os.makedirs(save_dir, exist_ok=True)
 
-    # Retrieve all USDT and BTC trading pairs from the Gate.io API
-    tickers = get_usdt_btc_trading_pairs()
-
-    # Initialize a single progress bar for the tickers
-    progress_bar = tqdm(total=len(tickers), desc='Processing Tickers', position=0)
-
-    with ThreadPoolExecutor(max_workers=num_threads) as executor:
-        futures = {executor.submit(download_candlestick_data_all_timeframes, ticker): ticker for ticker in tickers}
-        for future in futures:
-            ticker = futures[future]
-            try:
-                # Wait for the future to complete
-                result = future.result()
-                # Update the progress bar after each ticker is processed
-                progress_bar.update(1)
-            except KeyboardInterrupt:
-                print("Keyboard interrupt detected, waiting for threads to finish...")
-                executor.shutdown(wait=True)
-                break
-    progress_bar.close()  # Ensure the progress bar is closed properly
+    try:
+        with ThreadPoolExecutor(max_workers=num_threads) as executor:
+            for market in args.markets:
+                # Delisted tickers are found by listing the archive, so only restrict when asked to
+                active_tickers = set(get_trading_pairs(market, quotes)) if args.no_delisted else None
+                # Skip timeframes / extra types this market doesn't have
+                data_types = [f"candlesticks_{tf}" for tf in args.timeframes
+                              if not (tf == "30s" and market != "spot") and not (tf == "10s" and market == "spot")]
+                data_types += [t for t in args.extra if t in extra_types[market]]
+                for data_type in data_types:
+                    download_data_type(market, data_type, quotes, active_tickers, executor)
+    except KeyboardInterrupt:
+        print("\nKeyboardInterrupt received. Exiting...")
+        os._exit(1)
 
 
 if __name__ == "__main__":

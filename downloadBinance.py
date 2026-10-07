@@ -15,6 +15,8 @@ Key features include:
 - Handling HTTP errors gracefully and skipping downloads for unavailable data.
 - Organizing downloaded files into directories based on the trading pair and timeframe for easy 
   access and management.
+- Also downloading delisted trading pairs (found by listing the data archive) and never deleting
+  their data, so backtests are free of survivorship bias.
 - Keeping a log of downloaded tickers to avoid re-downloading data.
 
 The script requires external libraries including requests for HTTP requests, datetime and dateutil 
@@ -24,12 +26,13 @@ Note: This script is intended for educational and research purposes, and its use
 Binance's API terms of service.
 """
 
+import argparse
 import os
 import requests
 import signal
-from datetime import date, timedelta
-from dateutil.relativedelta import relativedelta
 from concurrent.futures import ThreadPoolExecutor
+
+from binanceArchive import list_symbols, list_zip_files
 
 # Set the base URL for the Binance data download
 base_url = "https://data.binance.vision"
@@ -49,21 +52,32 @@ max_errors = 2
 # timeframes = ["30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d", '3d', '1mo', '1w']
 timeframes=['1m', '5m', '15m', '30m', '1h', '2h', '4h', '6h', '8h', '12h', '1d', '3d', '1w', '1mo', '3m']
 
-# Download active trading pairs from Binance
-def get_usdt_btc_trading_pairs():
+# Default quote assets to download data for
+default_quotes = ["USDC", "ETH", "BTC"]
+
+
+# Download active trading pairs from Binance for the given quote assets
+def get_usdt_btc_trading_pairs(quotes=default_quotes):
     # Set up the API endpoint and parameters
     endpoint = "https://api.binance.com/api/v3/exchangeInfo?symbolStatus=TRADING"
 
     # Make the API request
     response = requests.get(endpoint)
 
-    # Parse the response JSON and extract the trading pairs
-    pairs = [f"{pair['symbol']}" for pair in response.json()["symbols"] if pair["quoteAsset"] == "USDT"]
-    pairs += [f"{pair['symbol']}" for pair in response.json()["symbols"] if pair["quoteAsset"] == "USDC"]
-    pairs += [f"{pair['symbol']}" for pair in response.json()["symbols"] if pair["quoteAsset"] == "ETH"]
-    pairs += [f"{pair['symbol']}" for pair in response.json()["symbols"] if pair["quoteAsset"] == "BTC"]
+    # Parse the response JSON and extract the actively trading pairs (grouped by quote asset)
+    symbols = response.json()["symbols"]
+    pairs = []
+    for quote in quotes:
+        pairs += [pair["symbol"] for pair in symbols if pair["quoteAsset"] == quote and pair["status"] == "TRADING"]
     # Return the list of trading pairs
     return pairs
+
+
+# Find delisted tickers: symbols present in the Binance data archive that are no longer trading.
+# Their data is kept (and downloaded) so backtests are not survivorship-biased.
+def get_delisted_tickers(active_tickers, quotes=default_quotes):
+    archived = list_symbols("spot/monthly/klines")
+    return sorted(s for s in archived if s.endswith(tuple(quotes)) and s not in set(active_tickers))
 
 # Define the function to download a file from the Binance data download URL
 def download_file(url, save_path):
@@ -78,8 +92,7 @@ def download_candlestick_data(ticker, timeframe):
     """
     Downloads candlestick data for a given ticker and timeframe from Binance.
     This function creates a subfolder inside the save directory for the specified ticker and timeframe,
-    and downloads the candlestick data for each month starting from the current month and going backwards
-    until no more data is found.
+    and downloads every monthly candlestick file listed in the Binance data archive that is not already on disk.
     Args:
         ticker (str): The ticker symbol for the cryptocurrency (e.g., 'BTCUSDT').
         timeframe (str): The timeframe for the candlestick data (e.g., '1d', '1h').
@@ -88,44 +101,24 @@ def download_candlestick_data(ticker, timeframe):
     Notes:
         - The function assumes that the base URL and save directory are defined globally.
         - The function skips downloading if the file already exists and is not empty.
-        - The function stops downloading when a 404 HTTP error is encountered, indicating no more data is available.
     """
-    # Set the parameters for the candlestick data URL
-    biz = "spot"
-    interval = timeframe
-    # print(interval)
-    today = date.today() - relativedelta(months=+1)
-    year_month = today.strftime("%Y-%m")
-    # print(year_month)
-    # quit()
-
     # Create a subfolder inside the save directory for the current ticker and timeframe
     ticker_dir = os.path.join(save_dir, ticker, timeframe)
     os.makedirs(ticker_dir, exist_ok=True)
 
-    # Download candlestick data for each day in the current month
-    while True:
-        year_month = today.strftime("%Y-%m")
-        # url = f"{base_url}/data/{biz}/daily/klines/{ticker}/{interval}/{ticker}-{interval}-{year_month}-{today.day:02d}.zip"
-        url = f"{base_url}/data/{biz}/monthly/klines/{ticker}/{interval}/{ticker}-{interval}-{year_month}.zip"
-        # save_path = os.path.join(ticker_dir, f"{ticker}-{interval}-{year_month}-{today.day:02d}.zip")
-        save_path = os.path.join(ticker_dir, f"{ticker}-{interval}-{year_month}.zip")
-
-        if os.path.exists(save_path) and os.path.getsize(save_path) == 0:
-            os.remove(save_path)
-        elif os.path.exists(save_path):
-            today = today - relativedelta(months=+1)
+    # List what the archive holds (works for delisted tickers whose data ended long ago)
+    # and download every month we don't already have
+    for key in list_zip_files(f"data/spot/monthly/klines/{ticker}/{timeframe}/"):
+        save_path = os.path.join(ticker_dir, os.path.basename(key))
+        if os.path.exists(save_path) and os.path.getsize(save_path) > 0:
             continue
-        
+        url = f"{base_url}/{key}"
         try:
             download_file(url, save_path)
             print(f"Downloaded {url} to {save_path}")
         except requests.exceptions.HTTPError as e:
-            if e.response.status_code == 404:
-                # print(f"{url} not found. Skipping...")
-                break
-        # Move to the previous day
-        today = today - relativedelta(months=+1)
+            if e.response.status_code != 404:
+                raise
 
 # Define the function to download all available candlestick data for a given ticker
 def download_candlestick_data_all_timeframes(ticker):
@@ -136,12 +129,27 @@ def download_candlestick_data_all_timeframes(ticker):
 # Define the main function to download all available candle
 
 def main():
+    parser = argparse.ArgumentParser(description="Download Binance spot candlestick data (including delisted symbols)")
+    parser.add_argument("--quotes", nargs="+", default=default_quotes, metavar="QUOTE",
+                        help=f"Quote assets to download, e.g. USDT USDC (default: {' '.join(default_quotes)})")
+    parser.add_argument("--timeframes", nargs="+", default=timeframes, choices=timeframes, metavar="TF",
+                        help=f"Timeframes to download, e.g. 1d (default: all of {' '.join(timeframes)})")
+    parser.add_argument("--no-delisted", action="store_true",
+                        help="Only download currently trading symbols")
+    args = parser.parse_args()
+    timeframes[:] = args.timeframes
+    quotes = [q.upper() for q in args.quotes]
+
     # Create the directory to save the downloaded files
     os.makedirs(save_dir, exist_ok=True)
 
     # Retrieve all trading pairs from the Binance API
-    tickers = get_usdt_btc_trading_pairs()
+    tickers = get_usdt_btc_trading_pairs(quotes)
     # print(tickers)
+
+    # Also download delisted tickers (kept on disk for backtesting)
+    if not args.no_delisted:
+        tickers += get_delisted_tickers(tickers, quotes)
 
     # Check the log file for previously downloaded tickers
     downloaded_tickers = []
