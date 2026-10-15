@@ -39,7 +39,7 @@ def get_usdt_btc_trading_pairs(quotes=("USDC",)):
 
 
 # Non-ticker dataset subfolders that live directly under save_dir alongside ticker directories
-dataset_subfolders = ["premiumIndexKlines", "fundingRate"]
+dataset_subfolders = ["premiumIndexKlines", "fundingRate", "openInterest"]
 
 
 # Find delisted perpetuals: symbols present in the Binance data archive that are no longer trading.
@@ -88,13 +88,21 @@ def download_funding_rate_data(ticker):
     dataset = "fundingRate"
     download_missing(f"data/futures/um/monthly/{dataset}/{ticker}/", os.path.join(save_dir, dataset, ticker))
 
+# Define the function to download open interest data for a given ticker.
+# Binance only publishes open interest in the daily "metrics" archive (no monthly files); each file holds
+# 5-minute rows with sum_open_interest, sum_open_interest_value and long/short ratio columns.
+def download_open_interest_data(ticker):
+    download_missing(f"data/futures/um/daily/metrics/{ticker}/", os.path.join(save_dir, "openInterest", ticker))
+
 # The set of independently-trackable datasets a ticker can be downloaded for
-datasets = ["klines", "premiumIndexKlines", "fundingRate"]
+datasets = ["klines", "premiumIndexKlines", "fundingRate", "openInterest"]
 
 # Download a single dataset for a ticker (all timeframes, if the dataset has any)
 def download_dataset(ticker, dataset):
     if dataset == "fundingRate":
         download_funding_rate_data(ticker)
+    elif dataset == "openInterest":
+        download_open_interest_data(ticker)
     else:
         with ThreadPoolExecutor(max_workers=num_threads) as executor:
             executor.map(lambda tf: download_klines_style_data(ticker, tf, dataset), timeframes)
@@ -134,7 +142,7 @@ def main():
 
     # Check the log file for previously completed (ticker, dataset) pairs.
     # Entries are stored as "TICKER:dataset". Older log entries with no ":dataset"
-    # suffix predate the premiumIndexKlines/fundingRate additions and mean only
+    # suffix predate the premiumIndexKlines/fundingRate/openInterest additions and mean only
     # "klines" was completed for that ticker.
     completed = set()
     if use_log and os.path.exists(os.path.join(save_dir, logFile)):

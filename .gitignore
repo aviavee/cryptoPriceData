@@ -10,3 +10,4 @@ importBinance.py
 *.log
 __pycache__
 .env
+data_OSE/
