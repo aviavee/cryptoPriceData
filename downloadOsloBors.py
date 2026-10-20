@@ -136,8 +136,8 @@ def save_monthly(ticker, timeframe, klines, base_dir=None, merge=False):
 
 
 # Load the per-ticker download state
-def load_metadata():
-    path = os.path.join(save_dir, "metadata.json")
+def load_metadata(base_dir=None):
+    path = os.path.join(base_dir or save_dir, "metadata.json")
     if os.path.exists(path):
         with open(path) as f:
             return json.load(f)
@@ -145,8 +145,8 @@ def load_metadata():
 
 
 # Write the download state atomically (called after every ticker so an interrupted run resumes)
-def save_metadata(metadata):
-    path = os.path.join(save_dir, "metadata.json")
+def save_metadata(metadata, base_dir=None):
+    path = os.path.join(base_dir or save_dir, "metadata.json")
     with open(f"{path}.tmp", "w") as f:
         json.dump(metadata, f, indent=2, sort_keys=True)
     os.replace(f"{path}.tmp", path)
@@ -155,8 +155,8 @@ def save_metadata(metadata):
 # Rebuild the state of a ticker and timeframe from the monthly files on disk, for data downloaded
 # before metadata.json existed. Assumes the files hold adjusted prices unless --raw is given; if
 # Yahoo has re-adjusted since, the close check triggers a full refresh anyway.
-def state_from_disk(ticker, timeframe, adjusted):
-    ticker_dir = os.path.join(save_dir, ticker, timeframe)
+def state_from_disk(ticker, timeframe, adjusted, base_dir=None):
+    ticker_dir = os.path.join(base_dir or save_dir, ticker, timeframe)
     files = sorted(f for f in os.listdir(ticker_dir) if f.endswith(".zip")) if os.path.isdir(ticker_dir) else []
     if not files:
         return None
@@ -175,10 +175,10 @@ def state_from_disk(ticker, timeframe, adjusted):
 
 
 # Fetch the full history Yahoo serves for a ticker and timeframe
-def fetch_full(yt, timeframe, adjusted):
+def fetch_full(yt, timeframe, adjusted, actions=False):
     interval, max_days = timeframes[timeframe]
     if max_days is None:
-        return yt.history(period="max", interval=interval, auto_adjust=adjusted, actions=False)
+        return yt.history(period="max", interval=interval, auto_adjust=adjusted, actions=actions)
     # period="730d" gives the most intraday history (it appears to count trading days), but for
     # stocks listed less than 730 days ago yfinance starts at the listing date, which Yahoo
     # rejects when that is more than 730 calendar days ago. Fall back to an explicit start date.
@@ -187,21 +187,26 @@ def fetch_full(yt, timeframe, adjusted):
     level = yf_logger.level
     yf_logger.setLevel(logging.CRITICAL)
     try:
-        df = yt.history(period="730d", interval=interval, auto_adjust=adjusted, actions=False)
+        df = yt.history(period="730d", interval=interval, auto_adjust=adjusted, actions=actions)
     finally:
         yf_logger.setLevel(level)
     if df.empty:
         start = (pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=max_days)).date()
-        df = yt.history(start=start, interval=interval, auto_adjust=adjusted, actions=False)
+        df = yt.history(start=start, interval=interval, auto_adjust=adjusted, actions=actions)
     return df
 
 
 # Download a ticker and timeframe, incrementally when the stored state allows it.
 # Returns (rows fetched, rows newer than what was on disk, mode) and updates state in place.
-def download_ticker(ticker, timeframe, state, adjusted=True, full=False):
+# symbol is the Yahoo symbol (default: the Oslo symbol of ticker) and base_dir the output directory
+# (default: save_dir). With on_actions, the fetched frame (including the Dividends and Stock Splits
+# columns) is passed to on_actions(df) after the prices are saved.
+def download_ticker(ticker, timeframe, state, adjusted=True, full=False, symbol=None, base_dir=None,
+                    on_actions=None):
     interval, max_days = timeframes[timeframe]
-    yt = yf.Ticker(yahoo_symbol(ticker))
-    last = state.get(timeframe) or state_from_disk(ticker, timeframe, adjusted)
+    yt = yf.Ticker(symbol or yahoo_symbol(ticker))
+    actions = on_actions is not None
+    last = state.get(timeframe) or state_from_disk(ticker, timeframe, adjusted, base_dir)
     if last and last.get("adjusted") != adjusted:
         full = True
     if last and max_days is not None:
@@ -215,7 +220,7 @@ def download_ticker(ticker, timeframe, state, adjusted=True, full=False):
         # Refetch from the check bar: its close tells whether Yahoo has re-adjusted the history
         # since the last run, and the bars after it may have been incomplete
         start = pd.Timestamp(last["check_open_time"], unit="ms").date()
-        df = yt.history(start=start, interval=interval, auto_adjust=adjusted, actions=False)
+        df = yt.history(start=start, interval=interval, auto_adjust=adjusted, actions=actions)
         klines = to_klines(df, timeframe) if not df.empty else None
         overlap = None if klines is None else klines[klines["open_time"] == last["check_open_time"]]
         if overlap is not None and len(overlap) and \
@@ -225,14 +230,16 @@ def download_ticker(ticker, timeframe, state, adjusted=True, full=False):
             mode = "full (history re-adjusted)"
             klines = None
     if klines is None:
-        df = fetch_full(yt, timeframe, adjusted)
+        df = fetch_full(yt, timeframe, adjusted, actions)
         if df.empty:
             return 0, 0, mode
         klines = to_klines(df, timeframe)
 
     # Always merge: for 1h this keeps months older than Yahoo's window, and it keeps the start
     # of the oldest month when Yahoo's window begins mid-month
-    save_monthly(ticker, timeframe, klines, merge=True)
+    save_monthly(ticker, timeframe, klines, base_dir=base_dir, merge=True)
+    if actions:
+        on_actions(df)
     new_rows = int((klines["open_time"] > last["last_open_time"]).sum()) if last else len(klines)
     tail = klines.iloc[-1]
     check = klines.iloc[-2] if len(klines) > 1 else tail
