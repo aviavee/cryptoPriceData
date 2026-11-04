@@ -1,13 +1,9 @@
 import argparse
 import os
-import requests
-import signal
-from concurrent.futures import ThreadPoolExecutor
+import sys
+import threading
 
-from binanceArchive import list_symbols, list_zip_files
-
-# Set the base URL for the Binance data download
-base_url = "https://data.binance.vision"
+from binanceArchive import download_missing, list_symbols, run_jobs, session
 
 # Define the directory to save the downloaded files
 save_dir = "/home/erlend/data/pricedata/binance_futures/monthly"
@@ -15,8 +11,6 @@ logFile = "logBinanceFutures.txt"
 
 # Define the number of threads to use for downloading files
 num_threads = 15
-num_errors = []
-max_errors = 2
 
 # Define the available timeframes
 timeframes = ["1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d", '3d']
@@ -27,7 +21,8 @@ def get_usdt_btc_trading_pairs(quotes=("USDC",)):
     endpoint = "https://fapi.binance.com/fapi/v1/exchangeInfo"
 
     # Make the API request
-    response = requests.get(endpoint)
+    response = session.get(endpoint, timeout=60)
+    response.raise_for_status()
 
     # Parse the response JSON and extract only actively trading perpetual pairs for the given quote assets
     pairs = [pair['symbol'] for pair in response.json()["symbols"]
@@ -49,29 +44,6 @@ def get_delisted_tickers(active_tickers, quotes=("USDC",)):
     archived = list_symbols("futures/um/monthly/klines")
     return sorted(s for s in archived if s.endswith(tuple(quotes)) and "_" not in s and s not in set(active_tickers))
 
-
-# Download every .zip under an archive prefix that is not already in ticker_dir
-def download_missing(archive_prefix, ticker_dir):
-    os.makedirs(ticker_dir, exist_ok=True)
-    for key in list_zip_files(archive_prefix):
-        save_path = os.path.join(ticker_dir, os.path.basename(key))
-        if os.path.exists(save_path) and os.path.getsize(save_path) > 0:
-            continue
-        url = f"{base_url}/{key}"
-        try:
-            download_file(url, save_path)
-            print(f"Downloaded {url} to {save_path}")
-        except requests.exceptions.HTTPError as e:
-            if e.response.status_code != 404:
-                raise
-
-# Define the function to download a file from the Binance data download URL
-def download_file(url, save_path):
-    response = requests.get(url, stream=True)
-    response.raise_for_status()
-    with open(save_path, "wb") as f:
-        for chunk in response.iter_content(chunk_size=8192):
-            f.write(chunk)
 
 # Define the function to download all available candlestick-style (klines/premiumIndexKlines) data for a given ticker, dataset and timeframe
 def download_klines_style_data(ticker, timeframe, dataset="klines"):
@@ -97,17 +69,16 @@ def download_open_interest_data(ticker):
 # The set of independently-trackable datasets a ticker can be downloaded for
 datasets = ["klines", "premiumIndexKlines", "fundingRate", "openInterest"]
 
-# Download a single dataset for a ticker (all timeframes, if the dataset has any)
+# Download a single dataset for a ticker (all selected timeframes, if the dataset has any)
 def download_dataset(ticker, dataset):
     if dataset == "fundingRate":
         download_funding_rate_data(ticker)
     elif dataset == "openInterest":
         download_open_interest_data(ticker)
     else:
-        with ThreadPoolExecutor(max_workers=num_threads) as executor:
-            executor.map(lambda tf: download_klines_style_data(ticker, tf, dataset), timeframes)
+        for tf in timeframes:
+            download_klines_style_data(ticker, tf, dataset)
 
-# Define the main function to download all available candle
 
 def main():
     parser = argparse.ArgumentParser(description="Download Binance USDT-M futures data (including delisted symbols)")
@@ -119,6 +90,9 @@ def main():
                         help=f"Datasets to download (default: all of {' '.join(datasets)})")
     parser.add_argument("--no-delisted", action="store_true",
                         help="Only download currently trading symbols")
+    parser.add_argument("--resume", action="store_true",
+                        help=f"Skip (ticker, dataset) pairs listed in {logFile}, to continue an interrupted run. "
+                             "Do not use for monthly updates: logged pairs would miss the new month.")
     args = parser.parse_args()
     quotes = [q.upper() for q in args.quotes]
     # The log marks a (ticker, dataset) as fully downloaded, which is not true for a partial
@@ -128,62 +102,37 @@ def main():
         timeframes[:] = args.timeframes
     selected_datasets = args.datasets or datasets
 
-    # Create the directory to save the downloaded files
     os.makedirs(save_dir, exist_ok=True)
+    log_path = os.path.join(save_dir, logFile)
 
-    # Retrieve all trading pairs from the Binance API
     tickers = get_usdt_btc_trading_pairs(quotes)
-    # tickers = ['BTCUSDT']
-    # print(tickers)
-
     # Also download delisted tickers (kept on disk for backtesting)
     if not args.no_delisted:
         tickers += get_delisted_tickers(tickers, quotes)
 
-    # Check the log file for previously completed (ticker, dataset) pairs.
-    # Entries are stored as "TICKER:dataset". Older log entries with no ":dataset"
-    # suffix predate the premiumIndexKlines/fundingRate/openInterest additions and mean only
-    # "klines" was completed for that ticker.
+    # With --resume, skip (ticker, dataset) pairs a previous run completed. Entries are "TICKER:dataset";
+    # older entries with no ":dataset" suffix mean only "klines" was completed for that ticker.
     completed = set()
-    if use_log and os.path.exists(os.path.join(save_dir, logFile)):
-        with open(os.path.join(save_dir, logFile), "r") as f:
+    if args.resume and use_log and os.path.exists(log_path):
+        with open(log_path) as f:
             for line in f.read().splitlines():
-                if not line:
-                    continue
-                if ":" in line:
-                    ticker, dataset = line.split(":", 1)
-                else:
-                    ticker, dataset = line, "klines"
-                completed.add((ticker, dataset))
+                if line:
+                    ticker, _, dataset = line.partition(":")
+                    completed.add((ticker, dataset or "klines"))
 
-    # Function to handle graceful shutdown on KeyboardInterrupt
-    def handle_keyboard_interrupt(executor):
-        # Shut down the executor and cancel all threads
-        print("\nKeyboardInterrupt received. Shutting down...")
-        executor.shutdown(wait=False)
-        print("Executor shut down. Exiting...")
+    # A pair is logged only after every file for it downloaded without error, so a failed or
+    # interrupted job is never recorded as done.
+    log_lock = threading.Lock()
 
-    # Set up a signal handler for KeyboardInterrupt
-    signal.signal(signal.SIGINT, lambda s, f: handle_keyboard_interrupt(executor=None))
+    def log_done(job):
+        if use_log:
+            with log_lock, open(log_path, "a") as f:
+                f.write(f"{job[0]}:{job[1]}\n")
 
-    # Download candlestick data using ThreadPoolExecutor
-    try:
-        with ThreadPoolExecutor(max_workers=num_threads) as executor:
-            futures = []
-            for ticker in tickers:
-                for dataset in selected_datasets:
-                    if (ticker, dataset) not in completed:
-                        future = executor.submit(download_dataset, ticker, dataset)
-                        futures.append(future)
-                        # Log the completed (ticker, dataset) pair
-                        if use_log:
-                            with open(os.path.join(save_dir, logFile), "a") as f:
-                                f.write(f"{ticker}:{dataset}\n")
-    except KeyboardInterrupt:
-        print("\nKeyboardInterrupt caught in main program. Cancelling tasks...")
-        # Shutting down the executor immediately
-        executor.shutdown(wait=False)
-        print("Tasks have been cancelled.")
+    jobs = [(t, d) for t in tickers for d in selected_datasets if (t, d) not in completed]
+    failures = run_jobs(jobs, lambda job: download_dataset(*job), num_threads, on_success=log_done)
+    sys.exit(1 if failures else 0)
+
 
 if __name__ == "__main__":
     main()
