@@ -13,6 +13,8 @@ import xml.etree.ElementTree as ET
 
 import requests
 
+from downloadUtil import TIMEOUT, session
+
 # download.gatedata.org ignores listing parameters, so list the bucket directly
 BUCKET_URL = "https://gateio-public-data.s3.ap-northeast-1.amazonaws.com"
 _NS = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
@@ -25,7 +27,7 @@ def _list(prefix, delimiter=None):
         params = {"prefix": prefix, "marker": marker}
         if delimiter:
             params["delimiter"] = delimiter
-        response = requests.get(BUCKET_URL, params=params)
+        response = session.get(BUCKET_URL, params=params, timeout=TIMEOUT)
         response.raise_for_status()
         root = ET.fromstring(response.content)
         prefixes = [e.text for e in root.findall("s3:CommonPrefixes/s3:Prefix", _NS)]

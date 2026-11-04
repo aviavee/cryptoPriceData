@@ -16,7 +16,8 @@ Key features include:
   (spot: deals; futures: trades, mark_prices, funding_updates, funding_applies).
 - Utilizing a ThreadPoolExecutor to download files concurrently, significantly improving the
   speed of data acquisition.
-- Handling HTTP errors gracefully and skipping downloads for unavailable data.
+- Retrying transient network errors, writing files atomically (gzip-verified) and reporting every
+  failed file at the end instead of crashing or leaving truncated files.
 - Organizing downloaded files as <market>/<data_type>/<ticker>/ (the layout checkGateIOFiles.py
   and downloadGateIOAll.py use).
 - Also downloading delisted trading pairs and contracts (found by listing the data archive) and
@@ -32,9 +33,11 @@ Gate.io's API terms of service.
 
 import argparse
 import os
-import requests
-from concurrent.futures import ThreadPoolExecutor
+import sys
 
+import requests
+
+from downloadUtil import download_file, run_jobs, session
 from gateioArchive import list_months, list_files, ticker_from_key
 
 # Set the base URL for the Gate.io data download
@@ -50,8 +53,8 @@ num_threads = 15
 markets = ["spot", "futures_usdt", "futures_btc"]
 
 # Define the available timeframes (30s only exists for spot, 10s only for futures)
-# timeframes = ["10s", "30s", "1m", "5m", "1h", "4h", "1d", "7d"]
-timeframes = ["1d"]
+timeframes = ["1m", "5m", "1h", "4h", "1d", "7d"]
+# timeframes = ["1d"]
 
 # Define the extra (non-candlestick) data types per market
 extra_types = {
@@ -67,24 +70,15 @@ default_quotes = ["USDT", "USDC"]
 # Download active trading pairs / contracts from Gate.io for a market
 def get_trading_pairs(market, quotes=default_quotes):
     if market == "spot":
-        response = requests.get("https://api.gateio.ws/api/v4/spot/currency_pairs")
+        response = session.get("https://api.gateio.ws/api/v4/spot/currency_pairs", timeout=60)
         response.raise_for_status()
         return [pair["id"] for pair in response.json()
                 if (quotes is None or pair["quote"] in quotes) and pair["trade_status"] == "tradable"]
 
     settle = market.split("_")[1]
-    response = requests.get(f"https://api.gateio.ws/api/v4/futures/{settle}/contracts")
+    response = session.get(f"https://api.gateio.ws/api/v4/futures/{settle}/contracts", timeout=60)
     response.raise_for_status()
     return [c["name"] for c in response.json() if c["status"] == "trading" and not c["in_delisting"]]
-
-
-# Define the function to download a file from the Gate.io data download URL
-def download_file(url, save_path):
-    response = requests.get(url, stream=True)
-    response.raise_for_status()
-    with open(save_path, "wb") as f:
-        for chunk in response.iter_content(chunk_size=8192):
-            f.write(chunk)
 
 
 # Define the function to download one archive file unless it is already on disk
@@ -105,17 +99,16 @@ def download_key(key):
         return
     url = f"{base_url}/{key}"
     try:
-        download_file(url, save_path)
-        print(f"Downloaded {url} to {save_path}")
+        download_file(url, save_path)  # atomic + gzip-verified, retries transient errors
     except requests.exceptions.HTTPError as e:
-        if os.path.exists(save_path):
-            os.remove(save_path)  # Clean up partially downloaded file
-        if e.response.status_code != 404:
-            print(f"Failed to download {url}: {e}")
+        if e.response is not None and e.response.status_code == 404:
+            return
+        raise  # reported by run_jobs instead of being lost
+    print(f"Downloaded {url} to {save_path}", flush=True)
 
 
 # Define the function to download all data of one data type in a market
-def download_data_type(market, data_type, quotes, active_tickers, executor):
+def download_data_type(market, data_type, quotes, active_tickers):
     """
     Lists every month in the archive for the data type and downloads the files of the wanted tickers.
     Args:
@@ -123,21 +116,25 @@ def download_data_type(market, data_type, quotes, active_tickers, executor):
         data_type (str): The archive folder, e.g. 'candlesticks_1h' or 'funding_applies'.
         quotes (list | None): Spot quote assets to keep, e.g. ['USDT', 'USDC'], or None for all pairs.
         active_tickers (set | None): Only download these tickers, or None to include delisted ones.
-        executor (ThreadPoolExecutor): Executor the downloads are submitted to.
+    Returns:
+        list: (key, exception) for every file that failed, so the run can report them at the end.
     """
     data_path = f"{market}/{data_type}"
     suffixes = tuple(f"_{q}" for q in quotes) if quotes and market == "spot" else ("",)
     months = list_months(data_path)
     if not months:
         print(f"{data_path}: not in the archive, skipping")
-        return
+        return []
+    failures = []
     for month in months:
         keys = [k for k in list_files(data_path, month) if ticker_from_key(k).endswith(suffixes)]
         if active_tickers is not None:
             keys = [k for k in keys if ticker_from_key(k) in active_tickers]
         print(f"{data_path}/{month}: {len(keys)} files")
-        # Wait for the month to finish before listing the next one
-        list(executor.map(download_key, keys))
+        # Wait for the month to finish before listing the next one. A failed file no longer
+        # aborts the run: it is reported and the run continues (rerun to fetch what failed).
+        failures += run_jobs(keys, download_key, num_threads)
+    return failures
 
 
 def main():
@@ -161,21 +158,26 @@ def main():
     # Create the directory to save the downloaded files
     os.makedirs(save_dir, exist_ok=True)
 
-    try:
-        with ThreadPoolExecutor(max_workers=num_threads) as executor:
-            for market in args.markets:
-                # Delisted tickers are found by listing the archive, so only restrict when asked to
-                active_tickers = set(get_trading_pairs(market, quotes)) if args.no_delisted else None
-                # Skip timeframes / extra types this market doesn't have
-                data_types = [f"candlesticks_{tf}" for tf in args.timeframes
-                              if not (tf == "30s" and market != "spot") and not (tf == "10s" and market == "spot")]
-                data_types += [t for t in args.extra if t in extra_types[market]]
-                for data_type in data_types:
-                    download_data_type(market, data_type, quotes, active_tickers, executor)
-    except KeyboardInterrupt:
-        print("\nKeyboardInterrupt received. Exiting...")
-        os._exit(1)
+    failures = []
+    for market in args.markets:
+        # Delisted tickers are found by listing the archive, so only restrict when asked to
+        active_tickers = set(get_trading_pairs(market, quotes)) if args.no_delisted else None
+        # Skip timeframes / extra types this market doesn't have
+        data_types = [f"candlesticks_{tf}" for tf in args.timeframes
+                      if not (tf == "30s" and market != "spot") and not (tf == "10s" and market == "spot")]
+        data_types += [t for t in args.extra if t in extra_types[market]]
+        for data_type in data_types:
+            try:
+                failures += download_data_type(market, data_type, quotes, active_tickers)
+            except requests.exceptions.RequestException as e:
+                # Listing the archive failed even after retries: report and go on with the next type
+                print(f"FAILED listing {market}/{data_type}: {e!r}", flush=True)
+                failures.append((f"{market}/{data_type}", e))
 
+    print(f"\nAll done: {len(failures)} failed", flush=True)
+    for job, exc in failures:
+        print(f"  failed: {job}: {exc!r}", flush=True)
+    sys.exit(1 if failures else 0)
 
 if __name__ == "__main__":
     main()
