@@ -7,6 +7,7 @@ download data for delisted symbols (needed for survivorship-bias-free backtestin
 """
 
 import os
+import re
 import xml.etree.ElementTree as ET
 
 import requests
@@ -54,8 +55,23 @@ def list_zip_files(prefix):
     return keys
 
 
-def download_missing(archive_prefix, local_dir):
+_DATE_RE = re.compile(r"-(\d{4})-(\d{2})(?:-\d{2})?\.zip$")
+
+
+def months_cutoff(months):
+    """'YYYY-MM' of the first month to keep when downloading only the last `months` months
+    (months=1 means the current month only, i.e. the latest daily files / no completed monthly file)."""
+    from datetime import date
+    today = date.today()
+    total = today.year * 12 + today.month - 1 - (months - 1)
+    return f"{total // 12:04d}-{total % 12 + 1:02d}"
+
+
+def download_missing(archive_prefix, local_dir, since=None):
     """Download every .zip under an archive prefix that is not already in local_dir.
+
+    since: optional 'YYYY-MM'; files whose name dates (…-YYYY-MM.zip or …-YYYY-MM-DD.zip) are
+    earlier are skipped. Used to fetch only the most recent data.
 
     Returns the number of files downloaded. 404s (listed but not yet served) are skipped; any other
     error propagates so the caller can report the job as failed instead of silently losing data.
@@ -63,6 +79,10 @@ def download_missing(archive_prefix, local_dir):
     os.makedirs(local_dir, exist_ok=True)
     downloaded = 0
     for key in list_zip_files(archive_prefix):
+        if since:
+            m = _DATE_RE.search(key)
+            if m and f"{m.group(1)}-{m.group(2)}" < since:
+                continue
         save_path = os.path.join(local_dir, os.path.basename(key))
         if os.path.exists(save_path) and os.path.getsize(save_path) > 0:
             continue
@@ -75,4 +95,60 @@ def download_missing(archive_prefix, local_dir):
             raise
         print(f"Downloaded {url} to {save_path}", flush=True)
         downloaded += 1
+    return downloaded
+
+
+# ---------------------------------------------------------------------------------------------
+# Daily "tail": monthly archive files only appear a few days into the next month, daily files the
+# next day. The daily tree holds just the days after the newest local monthly file; daily files of
+# a month are deleted once its monthly file is on disk, so the two trees never overlap for long.
+# ---------------------------------------------------------------------------------------------
+
+_MONTHLY_RE = re.compile(r"-(\d{4}-\d{2})\.zip$")
+_DAILY_RE = re.compile(r"-(\d{4}-\d{2})-\d{2}\.zip$")
+
+
+def last_monthly(monthly_dir):
+    """Newest 'YYYY-MM' with a non-empty monthly zip in monthly_dir, or None."""
+    if not os.path.isdir(monthly_dir):
+        return None
+    months = [m.group(1) for f in os.listdir(monthly_dir)
+              if (m := _MONTHLY_RE.search(f)) and os.path.getsize(os.path.join(monthly_dir, f)) > 0]
+    return max(months, default=None)
+
+
+def _next_month(ym):
+    y, m = map(int, ym.split("-"))
+    return f"{y + m // 12:04d}-{m % 12 + 1:02d}"
+
+
+def prune_daily(daily_dir, monthly_dir):
+    """Delete daily zips of months that are covered by a monthly zip. Returns the number deleted."""
+    if not os.path.isdir(daily_dir):
+        return 0
+    covered = last_monthly(monthly_dir)
+    removed = 0
+    for f in os.listdir(daily_dir):
+        m = _DAILY_RE.search(f)
+        if m and covered and m.group(1) <= covered:
+            os.remove(os.path.join(daily_dir, f))
+            removed += 1
+    return removed
+
+
+def download_daily_tail(daily_archive_dir, stem, monthly_dir, daily_dir, fallback_months=2):
+    """Download the daily zips for every month after the newest local monthly file.
+
+    daily_archive_dir: e.g. 'data/spot/daily/klines/BTCUSDT/1h/'; stem: e.g. 'BTCUSDT-1h'.
+    Without any monthly file (new listing), the last `fallback_months` months are fetched.
+    Only the months needed are listed (key prefix '<stem>-YYYY-MM'), so this is cheap.
+    """
+    prune_daily(daily_dir, monthly_dir)
+    covered = last_monthly(monthly_dir)
+    current = months_cutoff(1)
+    month = _next_month(covered) if covered else months_cutoff(fallback_months)
+    downloaded = 0
+    while month <= current:
+        downloaded += download_missing(f"{daily_archive_dir}{stem}-{month}", daily_dir)
+        month = _next_month(month)
     return downloaded

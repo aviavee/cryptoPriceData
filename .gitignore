@@ -11,3 +11,4 @@ importBinance.py
 __pycache__
 .env
 data_OSE/
+nohup.out

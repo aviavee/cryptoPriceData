@@ -30,10 +30,12 @@ import argparse
 import os
 import sys
 
-from binanceArchive import download_missing, list_symbols, run_jobs, session
+from binanceArchive import download_daily_tail, download_missing, months_cutoff, list_symbols, run_jobs, session
 
 # Define the directory to save the downloaded files
 save_dir = "/home/erlend/data/pricedata/binance/monthly"
+# Daily files for the days after the newest monthly file (see binanceArchive.download_daily_tail)
+daily_dir = "/home/erlend/data/pricedata/binance/daily"
 
 # Define the number of threads to use for downloading files
 num_threads = 15
@@ -46,7 +48,7 @@ num_threads = 15
 timeframes=['1m', '5m', '15m', '30m', '1h', '2h', '4h', '6h', '8h', '12h', '1d', '3d', '1w', '1mo', '3m']
 
 # Default quote assets to download data for
-default_quotes = ["USDC", "ETH", "BTC"]
+default_quotes = ["USDC", "USDT", "ETH", "BTC"]
 
 
 # Download active trading pairs from Binance for the given quote assets
@@ -74,13 +76,19 @@ def get_delisted_tickers(active_tickers, quotes=default_quotes):
     return sorted(s for s in archived if s.endswith(tuple(quotes)) and s not in set(active_tickers))
 
 # Define the function to download all available candlestick data for a given ticker and timeframe
-def download_candlestick_data(ticker, timeframe):
+def download_candlestick_data(ticker, timeframe, since=None):
     """
     Download every monthly candlestick file listed in the Binance data archive for ticker/timeframe
     that is not already on disk (works for delisted tickers whose data ended long ago).
     Errors other than 404 are raised so the caller sees the job as failed.
     """
-    return download_missing(f"data/spot/monthly/klines/{ticker}/{timeframe}/", os.path.join(save_dir, ticker, timeframe))
+    return download_missing(f"data/spot/monthly/klines/{ticker}/{timeframe}/", os.path.join(save_dir, ticker, timeframe), since)
+
+
+def download_daily_candlestick_data(ticker, timeframe):
+    """Daily files for the months after the newest local monthly file of ticker/timeframe."""
+    return download_daily_tail(f"data/spot/daily/klines/{ticker}/{timeframe}/", f"{ticker}-{timeframe}",
+                               os.path.join(save_dir, ticker, timeframe), os.path.join(daily_dir, ticker, timeframe))
 
 
 def main():
@@ -91,12 +99,24 @@ def main():
                         help=f"Timeframes to download, e.g. 1d (default: all of {' '.join(timeframes)})")
     parser.add_argument("--no-delisted", action="store_true",
                         help="Only download currently trading symbols")
+    parser.add_argument("--months", type=int, default=None, metavar="N",
+                        help="Only download files from the last N months (incl. the current month), "
+                             "e.g. 3 for a quick update. Default: all history")
+    parser.add_argument("--daily", action="store_true",
+                        help=f"Only update the daily tail in {daily_dir}: the days after the newest monthly "
+                             "file, for currently trading symbols (daily files of months that now have a "
+                             "monthly file are deleted). Fast; meant to run every day")
     args = parser.parse_args()
+    since = months_cutoff(args.months) if args.months else None
     quotes = [q.upper() for q in args.quotes]
 
     os.makedirs(save_dir, exist_ok=True)
 
     tickers = get_usdt_btc_trading_pairs(quotes)
+    if args.daily:
+        jobs = [(t, tf) for t in tickers for tf in args.timeframes]
+        failures = run_jobs(jobs, lambda job: download_daily_candlestick_data(*job), num_threads)
+        sys.exit(1 if failures else 0)
     # Also download delisted tickers (kept on disk for backtesting)
     if not args.no_delisted:
         tickers += get_delisted_tickers(tickers, quotes)
@@ -104,7 +124,7 @@ def main():
     # Every (ticker, timeframe) is re-listed on each run; files already on disk are skipped, so
     # this both picks up new months and fills any gaps left by earlier failed runs.
     jobs = [(t, tf) for t in tickers for tf in args.timeframes]
-    failures = run_jobs(jobs, lambda job: download_candlestick_data(*job), num_threads)
+    failures = run_jobs(jobs, lambda job: download_candlestick_data(*job, since=since), num_threads)
     sys.exit(1 if failures else 0)
 
 
